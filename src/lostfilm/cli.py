@@ -220,7 +220,11 @@ def start_scheduler(
             bot_token=bot_token,
             chat_id=chat_id,
             pending_downloads=pending_downloads,
+            storage=storage,
         )
+
+        # LostFilm session cookies for authenticated torrent downloads
+        lf_cookies = {"uid": uid or "", "usess": usess or ""}
 
         # Initialize Deluge integration (optional)
         deluge_url = os.getenv("DELUGE_URL")
@@ -228,7 +232,6 @@ def start_scheduler(
         deluge_client = None
         if deluge_url:
             from lostfilm.deluge import DelugeClient
-            from lostfilm.bot import DownloadBot
 
             deluge_client = DelugeClient(
                 url=deluge_url,
@@ -237,19 +240,34 @@ def start_scheduler(
             )
             deluge_client.start_status_checker()
 
-            if notifier.is_enabled() and bot_token:
-                # LostFilm session cookies for authenticated torrent downloads
-                lf_cookies = {"uid": uid or "", "usess": usess or ""}
-                download_bot = DownloadBot(
-                    bot_token=bot_token,
-                    deluge_client=deluge_client,
-                    pending_downloads=pending_downloads,
-                    lf_cookies=lf_cookies,
-                )
-                download_bot.start()
+        # Telegram bot: download buttons, favourites toggle and /favourites
+        if notifier.is_enabled() and bot_token:
+            from lostfilm.bot import DownloadBot
+
+            download_bot = DownloadBot(
+                bot_token=bot_token,
+                deluge_client=deluge_client,
+                pending_downloads=pending_downloads,
+                lf_cookies=lf_cookies,
+                storage=storage,
+                allowed_chat_id=notifier.chat_id,
+            )
+            download_bot.start()
+
+        quality_preference = tuple(
+            q.strip()
+            for q in os.getenv("AUTO_DOWNLOAD_QUALITIES", "1080p,720p,SD,MP4").split(",")
+            if q.strip()
+        )
 
         scheduler = Scheduler(
-            client, storage, interval_seconds=interval, notifier=notifier
+            client,
+            storage,
+            interval_seconds=interval,
+            notifier=notifier,
+            downloader=deluge_client,
+            lf_cookies=lf_cookies,
+            quality_preference=quality_preference,
         )
 
         console.print("[bold blue]Starting scheduler...[/bold blue]")
