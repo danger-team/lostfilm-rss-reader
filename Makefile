@@ -1,5 +1,14 @@
 .PHONY: help install sync test lint format typecheck run clean docker-build docker-run test-telegram-live discover-chat-id
 
+IMAGE_NAME ?= lostfilm-rss-reader
+# Image tag: override with `make docker-build VERSION=1.2.3`, otherwise the current
+# git branch name is used (slashes replaced, since '/' is not valid in a Docker tag).
+VERSION ?= $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null | sed 's|/|-|g')
+ifeq ($(strip $(VERSION)),)
+VERSION := latest
+endif
+IMAGE := $(IMAGE_NAME):$(VERSION)
+
 # Default target
 help:
 	@echo "Usage: make <target>"
@@ -13,8 +22,8 @@ help:
 	@echo "  typecheck  Run static type checking with pyright"
 	@echo "  run        Run the CLI application"
 	@echo "  clean               Remove __pycache__ and .pytest_cache directories"
-	@echo "  docker-build        Build the Docker image"
-	@echo "  docker-run          Run the Docker container with .env file"
+	@echo "  docker-build        Build the Docker image tagged with VERSION (default: git branch)"
+	@echo "  docker-run          Run the Docker container (tag VERSION) with .env file"
 	@echo "  test-telegram-live  Send a real Telegram test notification (requires .env)"
 	@echo "  discover-chat-id    Discover your Telegram chat ID via getUpdates (requires TELEGRAM_BOT_TOKEN)"
 
@@ -44,10 +53,10 @@ clean:
 	rm -rf .pytest_cache
 
 docker-build:
-	docker build -t lostfilm-rss-reader:retry .
+	docker build -t $(IMAGE) .
 
 docker-run:
-	docker run --rm --env-file .env lostfilm-rss-reader:latest
+	docker run --rm --env-file .env $(IMAGE)
 
 test-telegram-live:
 	set -a && . ./.env && set +a && uv run pytest tests/test_telegram.py::TestTelegramNotifierLive -v
