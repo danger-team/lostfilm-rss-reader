@@ -8,6 +8,7 @@ import threading
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import NetworkError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -115,6 +116,7 @@ class DownloadBot:
             self.allowed_chat_id = int(allowed_chat_id)
         self._thread: Optional[threading.Thread] = None
         self._stop_event: Optional[asyncio.Event] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     def _is_allowed(self, update: Update) -> bool:
         if self.allowed_chat_id is None:
@@ -333,12 +335,17 @@ class DownloadBot:
         Uses the lower-level async API so no signal handlers are installed
         (those are restricted to the main thread in CPython).
         """
-        self._stop_event = asyncio.Event()
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
 
         app = self.build_application()
 
-        await app.initialize()
-        await app.start()
+        try:
+            await app.initialize()
+            await app.start()
+        except Exception:
+            await self._safe_shutdown(app)
+            raise
         logger.info("Telegram bot polling started.")
 
         try:
@@ -352,10 +359,14 @@ class DownloadBot:
             logger.debug("Could not register bot commands: %s", e)
 
         assert app.updater is not None  # always set when using default builder
-        await app.updater.start_polling(
-            allowed_updates=["callback_query", "message"],
-            drop_pending_updates=True,
-        )
+        try:
+            await app.updater.start_polling(
+                allowed_updates=["callback_query", "message"],
+                drop_pending_updates=True,
+            )
+        except Exception:
+            await self._safe_shutdown(app)
+            raise
 
         # Block here until process exits (daemon thread); stop_event lets
         # a graceful shutdown path signal us cleanly if ever needed.
@@ -370,15 +381,56 @@ class DownloadBot:
     # Thread lifecycle
     # ------------------------------------------------------------------
 
+    @staticmethod
+    async def _safe_shutdown(app: Application) -> None:
+        """Best-effort teardown of a partially started Application."""
+        for step in (
+            lambda: app.updater.stop() if app.updater and app.updater.running else None,
+            lambda: app.stop() if app.running else None,
+            app.shutdown,
+        ):
+            try:
+                coro = step()
+                if coro is not None:
+                    await coro
+            except Exception as e:
+                logger.debug("Error during bot teardown: %s", e)
+
+    RETRY_INITIAL_DELAY = 5.0
+    RETRY_MAX_DELAY = 300.0
+
+    async def _run_with_retry(self) -> None:
+        """
+        Run the bot, restarting with exponential backoff on network errors
+        (e.g. Telegram API unreachable at container startup).
+        """
+        self._stop_event = asyncio.Event()
+        delay = self.RETRY_INITIAL_DELAY
+        while not self._stop_event.is_set():
+            try:
+                await self._run_async()
+                return
+            except NetworkError as e:
+                logger.warning(
+                    "Telegram bot network error: %s. Retrying in %.0fs...", e, delay
+                )
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            delay = min(delay * 2, self.RETRY_MAX_DELAY)
+
     def _thread_target(self) -> None:
         """Entry point for the daemon thread — owns its own event loop."""
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        self._loop = loop
         try:
-            loop.run_until_complete(self._run_async())
+            loop.run_until_complete(self._run_with_retry())
         except Exception as e:
             logger.error("Bot polling thread crashed: %s", e, exc_info=True)
         finally:
+            self._loop = None
             loop.close()
 
     def start(self) -> None:
@@ -399,6 +451,5 @@ class DownloadBot:
         """Signal the polling loop to shut down gracefully."""
         if self._stop_event is not None:
             # Schedule set() on the loop that owns the event
-            if self._thread and self._thread.is_alive():
-                loop = asyncio.get_event_loop()
-                loop.call_soon_threadsafe(self._stop_event.set)
+            if self._thread and self._thread.is_alive() and self._loop is not None:
+                self._loop.call_soon_threadsafe(self._stop_event.set)
