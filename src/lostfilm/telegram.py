@@ -6,32 +6,30 @@ import os
 import re
 import urllib.parse
 import uuid
-from typing import Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import requests
 
 from lostfilm.models import Episode
+from lostfilm.shows import extract_series_names as _extract_series_names
+from lostfilm.shows import normalize_name as _normalize_name
+from lostfilm.shows import show_from_title
+
+if TYPE_CHECKING:
+    from lostfilm.storage import Storage
 
 logger = logging.getLogger(__name__)
 
+# Callback-data prefixes shared with lostfilm.bot
+FAV_ADD_PREFIX = "fav+:"
+FAV_REMOVE_PREFIX = "fav-:"
 
-def _normalize_name(name: str) -> str:
-    """Normalize show name for matching."""
-    return re.sub(r"[\W_]+", "", name).lower().strip()
 
-
-def _extract_series_names(title: str) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Extract Russian and English show names from an episode title.
-    Example: "Я тебя отыщу (I Will Find You). Эпизод четвёртый (S01E04)"
-             -> ("Я тебя отыщу", "I Will Find You")
-    """
-    match = re.match(r"^(.*?)\s*\(([^)]+)\)", title)
-    if match:
-        russian_name = match.group(1).strip()
-        english_name = match.group(2).strip()
-        return russian_name, english_name
-    return None, None
+def favorite_button(show_id: str, is_favorite: bool) -> Dict[str, str]:
+    """Inline button that toggles a show's favourite state."""
+    if is_favorite:
+        return {"text": "★ In favourites (tap to remove)", "callback_data": f"{FAV_REMOVE_PREFIX}{show_id}"}
+    return {"text": "☆ Add show to favourites", "callback_data": f"{FAV_ADD_PREFIX}{show_id}"}
 
 
 class TelegramNotifier:
@@ -42,6 +40,7 @@ class TelegramNotifier:
         bot_token: Optional[str],
         chat_id: Optional[str],
         pending_downloads: Optional[Dict[str, str]] = None,
+        storage: Optional["Storage"] = None,
     ):
         """
         Initialize the Telegram notifier.
@@ -58,7 +57,10 @@ class TelegramNotifier:
             pending_downloads: Shared dict mapping short UUIDs to torrent URLs.
                                When provided, episode notifications will include
                                inline "Send to Deluge" buttons.
+            storage: Optional Storage used to register shows and add a
+                     "favourite" toggle button to episode notifications.
         """
+        self.storage = storage
 
         # Fall back to environment variables if not provided explicitly.
         self.bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN") or None
@@ -231,12 +233,11 @@ class TelegramNotifier:
         ``self.pending_downloads`` so the callback data stays under Telegram's
         64-byte limit.
 
-        Returns the ``reply_markup`` dict, or ``None`` if there are no qualities
-        or no pending_downloads dict is configured.
-        """
-        if not episode.qualities:
-            return None
+        When a Storage is configured, a "favourite" toggle button for the
+        episode's show is appended as the last row.
 
+        Returns the ``reply_markup`` dict, or ``None`` if there are no buttons.
+        """
         buttons = []
         for quality, torrent_url in sorted(episode.qualities.items()):
             # Register a short key so callback_data stays ≤ 64 bytes
@@ -247,14 +248,31 @@ class TelegramNotifier:
                 [{"text": f"⬇ {quality} → Deluge", "callback_data": callback_data}]
             )
 
+        if self.storage is not None:
+            show = show_from_title(episode.title)
+            if show:
+                show_id, name_ru, name_en = show
+                try:
+                    self.storage.register_show(show_id, name_ru, name_en)
+                    is_fav = self.storage.is_favorite(show_id)
+                    buttons.append([favorite_button(show_id, is_fav)])
+                except Exception as e:
+                    logger.warning("Could not register show for %s: %s", episode.title, e)
+
+        if not buttons:
+            return None
         return {"inline_keyboard": buttons}
 
-    def send_episode_notification(self, episode: Episode) -> bool:
+    def send_episode_notification(
+        self, episode: Episode, status_note: Optional[str] = None
+    ) -> bool:
         """
         Send a notification for a new episode.
 
         Args:
             episode: The episode details to send.
+            status_note: Optional extra line appended to the message, e.g. the
+                         result of an automatic download for a favourite show.
 
         Returns:
             True if the notification was sent successfully (or if disabled), False otherwise.
@@ -294,6 +312,8 @@ class TelegramNotifier:
             f"<b>Downloads:</b>\n{links_block}\n\n"
             f'<a href="{lostfilm_link}">View on LostFilm</a>'
         )
+        if status_note:
+            message += f"\n\n{html.escape(status_note)}"
 
         # Telegram's Bot API requires chat_id to be an integer for private chats.
         chat_id: int | str = self.chat_id  # type: ignore[assignment]
