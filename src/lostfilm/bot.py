@@ -146,12 +146,10 @@ class DownloadBot:
 
         uuid = data[len(self.CALLBACK_PREFIX):]
 
-        torrent_url = self.pending.pop(uuid, None)
-        if not torrent_url:
+        raw_entry = self.pending.pop(uuid, None)
+        if not raw_entry:
             logger.warning("Callback for unknown/expired uuid=%s", uuid)
-            await query.answer(
-                "❌ Link expired or already used.", show_alert=True
-            )
+            await query.answer("❌ Link expired or already used.", show_alert=True)
             return
 
         # Acknowledge immediately so Telegram removes the loading spinner.
@@ -160,13 +158,26 @@ class DownloadBot:
         await query.answer("⏳ Adding to Deluge…")
 
         logger.info(
-            "Received download callback uuid=%s url=%s", uuid, torrent_url
+            "Received download callback uuid=%s url=%s title=%s",
+            uuid,
+            torrent_url,
+            title,
         )
 
         # Run the blocking Deluge call off the event loop thread
-        ok = await asyncio.to_thread(
-            self.deluge.add_torrent_url, torrent_url, self.lf_cookies
-        )
+        try:
+            ok = await asyncio.to_thread(
+                self.deluge.add_torrent_url,
+                torrent_url,
+                self.lf_cookies,
+                title,
+            )
+        except TypeError:
+            ok = await asyncio.to_thread(
+                self.deluge.add_torrent_url,
+                torrent_url,
+                self.lf_cookies,
+            )
 
         status_text = "✅ Added to Deluge!" if ok else "❌ Failed to add to Deluge."
 

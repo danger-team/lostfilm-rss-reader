@@ -54,7 +54,7 @@ class TelegramNotifier:
             bot_token: The Telegram bot token.
             chat_id: The chat ID to send notifications to.  Pass ``None`` to
                      let the notifier discover it automatically.
-            pending_downloads: Shared dict mapping short UUIDs to torrent URLs.
+            pending_downloads: Shared dict mapping short UUIDs to download info.
                                When provided, episode notifications will include
                                inline "Send to Deluge" buttons.
             storage: Optional Storage used to register shows and add a
@@ -67,7 +67,9 @@ class TelegramNotifier:
         self.chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID") or None
 
         # Shared dict populated here, consumed by the bot callback handler.
-        self.pending_downloads: Dict[str, str] = pending_downloads if pending_downloads is not None else {}
+        self.pending_downloads: Dict[str, Any] = (
+            pending_downloads if pending_downloads is not None else {}
+        )
 
         if self.bot_token and not self.chat_id:
             logger.info(
@@ -229,7 +231,7 @@ class TelegramNotifier:
         """
         Build a Telegram InlineKeyboardMarkup for Deluge download buttons.
 
-        Each button registers a short UUID → torrent_url entry in
+        Each button registers a short UUID → download info entry in
         ``self.pending_downloads`` so the callback data stays under Telegram's
         64-byte limit.
 
@@ -242,7 +244,11 @@ class TelegramNotifier:
         for quality, torrent_url in sorted(episode.qualities.items()):
             # Register a short key so callback_data stays ≤ 64 bytes
             short_id = uuid.uuid4().hex[:8]
-            self.pending_downloads[short_id] = torrent_url
+            self.pending_downloads[short_id] = {
+                "url": torrent_url,
+                "title": episode.title,
+                "quality": quality,
+            }
             callback_data = f"dl:{short_id}"  # 11 bytes
             buttons.append(
                 [{"text": f"⬇ {quality} → Deluge", "callback_data": callback_data}]
@@ -321,6 +327,7 @@ class TelegramNotifier:
             chat_id = int(self.chat_id)
 
         import json as _json
+
         reply_markup_json = _json.dumps(reply_markup) if reply_markup else None
 
         # If a poster URL is found, try to send it via sendPhoto
@@ -337,7 +344,9 @@ class TelegramNotifier:
             try:
                 response = requests.post(photo_url, data=photo_data, timeout=10)
                 response.raise_for_status()
-                logger.debug(f"Successfully sent photo notification for {episode.title}")
+                logger.debug(
+                    f"Successfully sent photo notification for {episode.title}"
+                )
                 return True
             except requests.RequestException as photo_err:
                 logger.warning(
@@ -388,3 +397,67 @@ class TelegramNotifier:
                     "Failed to send Telegram notification: %s %s", e, error_desc
                 )
             return False
+
+    def send_message(self, text: str) -> bool:
+        """
+        Send a plain text or HTML message to the configured Telegram chat.
+
+        Args:
+            text: The message text to send (HTML parse mode supported).
+
+        Returns:
+            True if sent successfully (or if notifier is disabled), False otherwise.
+        """
+        if not self.is_enabled():
+            return True
+
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        chat_id: int | str = self.chat_id  # type: ignore[assignment]
+        if str(self.chat_id).lstrip("-").isdigit():
+            chat_id = int(self.chat_id)
+
+        data: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "link_preview_options": '{"is_disabled": true}',
+        }
+
+        try:
+            response = requests.post(url, data=data, timeout=10)
+            response.raise_for_status()
+            logger.debug("Successfully sent Telegram message.")
+            return True
+        except requests.RequestException as e:
+            logger.error("Failed to send Telegram message: %s", e)
+            return False
+
+    def send_torrent_status_update(
+        self, title: str, status: str, details: Optional[str] = None
+    ) -> bool:
+        """
+        Send a status update for a torrent (added, downloaded, fail) to Telegram.
+
+        Args:
+            title: The title or identifier of the torrent.
+            status: Status string ('added', 'downloaded', or 'fail').
+            details: Optional extra details or error message.
+
+        Returns:
+            True if sent successfully, False otherwise.
+        """
+        if not self.is_enabled():
+            return True
+
+        safe_title = html.escape(title)
+        if status == "added":
+            msg = f"📥 <b>Torrent added to Deluge:</b>\n{safe_title}"
+        elif status == "downloaded":
+            msg = f"🎉 <b>Torrent downloaded:</b>\n{safe_title}"
+        elif status == "fail":
+            reason = f"\n<i>{html.escape(details)}</i>" if details else ""
+            msg = f"❌ <b>Torrent fail:</b>\n{safe_title}{reason}"
+        else:
+            msg = f"ℹ️ <b>Torrent status ({html.escape(status)}):</b>\n{safe_title}"
+
+        return self.send_message(msg)
