@@ -4,9 +4,27 @@ import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from dataclasses import dataclass
 from typing import List, Optional
 
 from lostfilm.models import Episode
+
+
+@dataclass
+class Show:
+    """A TV show known to the bot (seen in at least one notification)."""
+
+    id: str
+    name_ru: str
+    name_en: str
+    favorite: bool = False
+    favorited_at: Optional[str] = None
+
+    @property
+    def display_name(self) -> str:
+        if self.name_ru and self.name_en:
+            return f"{self.name_ru} ({self.name_en})"
+        return self.name_ru or self.name_en or self.id
 
 
 class Storage:
@@ -37,6 +55,17 @@ class Storage:
                     pub_date TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     qualities TEXT DEFAULT '{}'
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS shows (
+                    id TEXT PRIMARY KEY,
+                    name_ru TEXT NOT NULL DEFAULT '',
+                    name_en TEXT NOT NULL DEFAULT '',
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    favorited_at TEXT
                 )
                 """
             )
@@ -139,3 +168,76 @@ class Storage:
                     qualities=json.loads(row[4] or "{}"),
                 )
             return None
+
+    # ------------------------------------------------------------------
+    # Shows / favourites
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_show(row) -> Show:
+        return Show(
+            id=row[0],
+            name_ru=row[1],
+            name_en=row[2],
+            favorite=bool(row[3]),
+            favorited_at=row[4],
+        )
+
+    def register_show(self, show_id: str, name_ru: str, name_en: str) -> None:
+        """Insert a show if unknown, or refresh its names. Keeps the favourite flag."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO shows (id, name_ru, name_en) VALUES (?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name_ru = excluded.name_ru,
+                    name_en = excluded.name_en
+                """,
+                (show_id, name_ru or "", name_en or ""),
+            )
+            conn.commit()
+
+    def get_show(self, show_id: str) -> Optional[Show]:
+        """Return a show by ID, or None if unknown."""
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT id, name_ru, name_en, favorite, favorited_at FROM shows WHERE id = ?",
+                (show_id,),
+            ).fetchone()
+            return self._row_to_show(row) if row else None
+
+    def set_favorite(self, show_id: str, favorite: bool) -> bool:
+        """
+        Mark or unmark a show as favourite.
+
+        Returns:
+            True if the show exists (and was updated), False if it is unknown.
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "UPDATE shows SET favorite = ?, favorited_at = ? WHERE id = ?",
+                (
+                    1 if favorite else 0,
+                    datetime.now().isoformat() if favorite else None,
+                    show_id,
+                ),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def is_favorite(self, show_id: str) -> bool:
+        """Return True if the show is marked as favourite."""
+        show = self.get_show(show_id)
+        return bool(show and show.favorite)
+
+    def list_favorites(self) -> List[Show]:
+        """Return all favourite shows, sorted by name."""
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, name_ru, name_en, favorite, favorited_at FROM shows
+                WHERE favorite = 1
+                ORDER BY COALESCE(NULLIF(name_ru, ''), name_en) COLLATE NOCASE
+                """
+            ).fetchall()
+            return [self._row_to_show(r) for r in rows]

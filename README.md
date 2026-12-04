@@ -102,6 +102,16 @@ This will output:
 http://tracktor.in/rssdownloader.php?id=12345
 ```
 
+### Favourite Shows (Telegram bot)
+
+When the `scheduler` runs with `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` set, the bot also manages favourite shows:
+
+- **Mark as favourite** — every new-episode notification has a **☆ Add show to favourites** button (tap again to remove).
+- **Automatic download** — new episodes of favourite shows are added to Deluge automatically (requires `DELUGE_URL`). The quality is chosen by `AUTO_DOWNLOAD_QUALITIES` (default `1080p,720p,SD,MP4`), and the result is shown in the notification.
+- **List / remove** — send `/favourites` (or `/favorites`) to see your favourite shows; tap ❌ next to a show to remove it.
+
+The bot only responds to the configured `TELEGRAM_CHAT_ID`. Favourites are stored in the SQLite database (`shows` table).
+
 ## Error Handling
 
 The application handles various error conditions:

@@ -3,10 +3,16 @@
 import time
 import logging
 
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
+
 from lostfilm.client import LostFilmClient
+from lostfilm.models import Episode
+from lostfilm.shows import DEFAULT_QUALITY_PREFERENCE, pick_quality, show_from_title
 from lostfilm.storage import Storage
-from typing import Optional
 from lostfilm.telegram import TelegramNotifier
+
+if TYPE_CHECKING:
+    from lostfilm.deluge import DelugeClient
 
 # Configure logging
 logging.basicConfig(
@@ -24,6 +30,9 @@ class Scheduler:
         storage: Storage,
         interval_seconds: int = 3600,
         notifier: Optional[TelegramNotifier] = None,
+        downloader: Optional["DelugeClient"] = None,
+        lf_cookies: Optional[Dict[str, str]] = None,
+        quality_preference: Tuple[str, ...] = DEFAULT_QUALITY_PREFERENCE,
     ):
         """
         Initialize the scheduler.
@@ -33,11 +42,19 @@ class Scheduler:
             storage: Storage instance.
             interval_seconds: Check interval in seconds.
             notifier: Optional TelegramNotifier instance.
+            downloader: Optional DelugeClient. When set, new episodes of
+                        favourite shows are added to the download queue
+                        automatically.
+            lf_cookies: LostFilm session cookies for torrent downloads.
+            quality_preference: Quality order used for auto-downloads.
         """
         self.client = client
         self.storage = storage
         self.interval_seconds = interval_seconds
         self.notifier = notifier
+        self.downloader = downloader
+        self.lf_cookies = lf_cookies or {}
+        self.quality_preference = quality_preference
         self.running = False
 
     def check_once(self):
@@ -50,13 +67,51 @@ class Scheduler:
                 f"Check complete. Found {len(episodes)} episodes, stored {len(new_episodes)} new ones."
             )
 
-            # Send notifications
-            if self.notifier and new_episodes:
-                for episode in new_episodes:
-                    self.notifier.send_episode_notification(episode)
+            for episode in new_episodes:
+                self._process_new_episode(episode)
 
         except Exception as e:
             logger.error(f"Error during RSS check: {e}")
+
+    def _auto_download(self, episode: Episode) -> Optional[str]:
+        """
+        Queue *episode* in Deluge if it belongs to a favourite show.
+
+        Returns:
+            A human-readable status line, or None if nothing was attempted.
+        """
+        show = show_from_title(episode.title)
+        if not show:
+            return None
+        show_id, name_ru, name_en = show
+        self.storage.register_show(show_id, name_ru, name_en)
+
+        if not self.storage.is_favorite(show_id):
+            return None
+        if self.downloader is None:
+            logger.info("Favourite show episode %s: Deluge not configured, skipping auto-download.", episode.title)
+            return None
+
+        picked = pick_quality(episode.qualities, self.quality_preference)
+        if not picked:
+            return "⭐ Favourite show — no download link available."
+        quality, url = picked
+
+        logger.info("Auto-downloading favourite episode %s (%s)", episode.title, quality)
+        if self.downloader.add_torrent_url(url, self.lf_cookies):
+            return f"⭐ Favourite show — {quality} added to Deluge automatically ✅"
+        return f"⭐ Favourite show — failed to add {quality} to Deluge ❌"
+
+    def _process_new_episode(self, episode: Episode) -> None:
+        """Auto-download (if favourite) and notify about a single new episode."""
+        status_note = None
+        try:
+            status_note = self._auto_download(episode)
+        except Exception as e:
+            logger.error("Auto-download failed for %s: %s", episode.title, e)
+
+        if self.notifier:
+            self.notifier.send_episode_notification(episode, status_note=status_note)
 
     def start(self):
         """Start the periodic check loop."""
