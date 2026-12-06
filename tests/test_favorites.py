@@ -306,5 +306,41 @@ class TestBotHandlers(_TmpDbCase):
         self.assertIn("not configured", upd.callback_query.answer.call_args.args[0])
 
 
+class TestDownloadCallback(unittest.TestCase):
+    def _run(self, entry, deluge):
+        pending = {"abc123": entry}
+        bot = DownloadBot("1:x", deluge, pending, allowed_chat_id="1")
+        upd = _update("dl:abc123")
+        upd.callback_query.message.reply_text = AsyncMock()
+        asyncio.run(bot._handle_callback(upd, None))
+        self.assertNotIn("abc123", pending)
+        return upd.callback_query.message.reply_text.call_args.args[0]
+
+    def test_dict_entry_added(self):
+        deluge = MagicMock()
+        deluge.add_torrent_url.return_value = True
+        status = self._run({"url": "https://x/ep.torrent", "title": "Ep 1"}, deluge)
+        deluge.add_torrent_url.assert_called_once_with("https://x/ep.torrent", {}, "Ep 1")
+        self.assertIn("Added", status)
+
+    def test_deluge_failure_reported(self):
+        deluge = MagicMock()
+        deluge.add_torrent_url.return_value = False
+        status = self._run({"url": "https://x/ep.torrent", "title": "Ep 1"}, deluge)
+        self.assertIn("Failed", status)
+
+    def test_deluge_exception_reported(self):
+        deluge = MagicMock()
+        deluge.add_torrent_url.side_effect = RuntimeError("boom")
+        status = self._run({"url": "https://x/ep.torrent"}, deluge)
+        self.assertIn("Failed", status)
+
+    def test_plain_string_entry(self):
+        deluge = MagicMock()
+        deluge.add_torrent_url.return_value = True
+        self._run("https://x/ep.torrent", deluge)
+        self.assertEqual(deluge.add_torrent_url.call_args.args[0], "https://x/ep.torrent")
+
+
 if __name__ == "__main__":
     unittest.main()

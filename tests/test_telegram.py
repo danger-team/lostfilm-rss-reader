@@ -526,7 +526,7 @@ class TestDownloadBotCallback(unittest.IsolatedAsyncioTestCase):
         await bot._handle_callback(update, context)
 
         expected_msg = "✅ Added to Deluge: Медведь (The Bear). (S05E08)"
-        query.answer.assert_any_call(expected_msg, show_alert=True)
+        query.answer.assert_awaited_once_with("⏳ Adding to Deluge…")
         query.message.reply_text.assert_awaited_once_with(expected_msg)
         deluge_mock.add_torrent_url.assert_called_once_with(
             "https://example.com/download.torrent",
@@ -567,7 +567,7 @@ class TestDownloadBotCallback(unittest.IsolatedAsyncioTestCase):
         await bot._handle_callback(update, context)
 
         expected_msg = "❌ Failed to add to Deluge: Медведь (The Bear). (S05E08)"
-        query.answer.assert_any_call(expected_msg, show_alert=True)
+        query.answer.assert_awaited_once_with("⏳ Adding to Deluge…")
         query.message.reply_text.assert_awaited_once_with(expected_msg)
 
     async def test_handle_callback_string_fallback(self):
@@ -595,8 +595,10 @@ class TestDownloadBotCallback(unittest.IsolatedAsyncioTestCase):
 
         await bot._handle_callback(update, context)
 
-        expected_msg = "✅ Added to Deluge!"
-        query.answer.assert_any_call(expected_msg, show_alert=True)
+        query.answer.assert_awaited_once_with("⏳ Adding to Deluge…")
+        deluge_mock.add_torrent_url.assert_called_once_with(
+            "https://example.com/download.torrent", {}, None
+        )
 
 
 if __name__ == "__main__":

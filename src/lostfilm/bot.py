@@ -159,6 +159,24 @@ class DownloadBot:
         # reported as a reply message below.
         await query.answer("⏳ Adding to Deluge…")
 
+        if isinstance(raw_entry, dict):
+            torrent_url = raw_entry.get("url", "")
+            title = raw_entry.get("title")
+        elif isinstance(raw_entry, tuple):
+            torrent_url = raw_entry[0]
+            title = raw_entry[1] if len(raw_entry) > 1 else None
+        else:
+            torrent_url = str(raw_entry)
+            title = None
+
+        if not title and query.message:
+            msg_text = query.message.caption or query.message.text or ""
+            lines = [line.strip() for line in msg_text.splitlines() if line.strip()]
+            for i, line in enumerate(lines):
+                if "new episode available" in line.lower() and i + 1 < len(lines):
+                    title = lines[i + 1]
+                    break
+
         logger.info(
             "Received download callback uuid=%s url=%s title=%s",
             uuid,
@@ -174,14 +192,16 @@ class DownloadBot:
                 self.lf_cookies,
                 title,
             )
-        except TypeError:
-            ok = await asyncio.to_thread(
-                self.deluge.add_torrent_url,
-                torrent_url,
-                self.lf_cookies,
-            )
+        except Exception as e:
+            logger.error("Error adding torrent %s to Deluge: %s", torrent_url, e, exc_info=True)
+            ok = False
 
-        status_text = "✅ Added to Deluge!" if ok else "❌ Failed to add to Deluge."
+        if ok:
+            status_text = f"✅ Added to Deluge: {title}" if title else "✅ Added to Deluge!"
+        else:
+            status_text = (
+                f"❌ Failed to add to Deluge: {title}" if title else "❌ Failed to add to Deluge."
+            )
 
         # Reply to the notification message with a status line
         if query.message:
@@ -321,7 +341,24 @@ class DownloadBot:
             CommandHandler(["favourites", "favorites"], self._handle_list_favorites, filters=chat_filter)
         )
         app.add_handler(CommandHandler(["start", "help"], self._handle_help, filters=chat_filter))
+        app.add_error_handler(self._handle_error)
         return app
+
+    async def _handle_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Log unhandled handler exceptions and tell the user something went wrong."""
+        err = context.error
+        if isinstance(err, NetworkError) and not isinstance(update, Update):
+            # Polling hiccups (e.g. DNS failures) — the library retries itself.
+            logger.warning("Telegram network error: %s", err)
+            return
+        logger.error("Unhandled error while processing update: %s", err, exc_info=err)
+        message = update.effective_message if isinstance(update, Update) else None
+        if message is None:
+            return
+        try:
+            await message.reply_text(f"❌ Internal error: {err}")
+        except Exception as e:
+            logger.debug("Could not send error notice: %s", e)
 
     # ------------------------------------------------------------------
     # Async entrypoint — safe to run inside any thread's event loop
