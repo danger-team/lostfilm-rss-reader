@@ -12,11 +12,11 @@ WORKDIR /app
 
 # Copy project files
 COPY pyproject.toml uv.lock .python-version ./
-COPY src ./src
-COPY README.md ./
-
 # Install dependencies using uv
 RUN uv sync --frozen
+
+COPY src ./src
+COPY README.md ./
 
 # Default command to run the scheduler
 # Use environment variables for UID and USESS
