@@ -1,14 +1,74 @@
 """Deluge Web Client integration for adding torrents automatically."""
 
+import hashlib
 import logging
 import os
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _bencode_end(data: bytes, i: int) -> int:
+    """Return the index just past the bencoded value starting at *i*."""
+    c = data[i : i + 1]
+    if c == b"i":
+        return data.index(b"e", i) + 1
+    if c in (b"l", b"d"):
+        i += 1
+        while data[i : i + 1] != b"e":
+            if i >= len(data):
+                raise ValueError("unterminated container")
+            i = _bencode_end(data, i)
+        return i + 1
+    if c.isdigit():
+        colon = data.index(b":", i)
+        return colon + 1 + int(data[i:colon])
+    raise ValueError(f"invalid bencode at offset {i}")
+
+
+def torrent_info_hash(data: bytes) -> str | None:
+    """
+    Compute the v1 info-hash (hex SHA-1 of the bencoded ``info`` dict) of a
+    .torrent file. Returns ``None`` if *data* is not a valid torrent.
+    """
+    try:
+        if data[:1] != b"d":
+            return None
+        i = 1
+        while data[i : i + 1] != b"e":
+            key_end = _bencode_end(data, i)
+            colon = data.index(b":", i)
+            key = data[colon + 1 : key_end]
+            value_end = _bencode_end(data, key_end)
+            if key == b"info":
+                return hashlib.sha1(data[key_end:value_end]).hexdigest()
+            i = value_end
+    except (ValueError, IndexError):
+        pass
+    return None
+
+
+@dataclass
+class AddResult:
+    """Outcome of adding a torrent to Deluge. Truthy unless it failed."""
+
+    ADDED = "added"
+    EXISTS = "exists"
+    FAILED = "failed"
+
+    status: str
+    info_hash: str | None = None
+    error: str | None = None
+    state: str | None = None
+    progress: float | None = None
+
+    def __bool__(self) -> bool:
+        return self.status != self.FAILED
 
 
 class DelugeClient:
@@ -124,22 +184,31 @@ class DelugeClient:
             "added_at": time.time(),
         }
 
+    @staticmethod
+    def _find_torrent(client: Any, info_hash: str) -> dict[str, Any] | None:
+        """Return Deluge's status dict for *info_hash*, or None if it is absent."""
+        resp = client.get_torrent_status(
+            torrent_id=info_hash, keys=["name", "state", "progress"]
+        )
+        if resp and isinstance(resp.result, dict) and resp.result:
+            return resp.result
+        return None
+
     def _do_upload(
         self,
         torrent_bytes: bytes,
         title: str | None = None,
-    ) -> str | None:
+    ) -> AddResult:
         """
-        Upload torrent bytes to Deluge WebUI.
-
-        Returns:
-            Torrent info_hash string on success, None on failure.
+        Add torrent bytes to Deluge, unless Deluge already has that torrent,
+        and verify afterwards that Deluge actually holds it.
         """
         import os as _os
         import tempfile
 
         from deluge_web_client import DelugeWebClient, TorrentOptions  # type: ignore[import-untyped]
 
+        info_hash = torrent_info_hash(torrent_bytes)
         torrent_options = TorrentOptions(label="serials")
         with tempfile.NamedTemporaryFile(suffix=".torrent", delete=False) as tmp:
             tmp.write(torrent_bytes)
@@ -151,29 +220,69 @@ class DelugeClient:
                 login_resp = client.login()
                 if not login_resp or not login_resp.result:
                     logger.warning("Deluge login failed during upload: %s", login_resp)
-                    return None
+                    return AddResult(AddResult.FAILED, info_hash, error="Deluge login failed")
+
+                # 1. Already in Deluge? Then there is nothing to add.
+                if info_hash:
+                    try:
+                        existing = self._find_torrent(client, info_hash)
+                    except Exception as e:
+                        logger.warning("Could not check Deluge for %s: %s", info_hash, e)
+                        existing = None
+                    if existing:
+                        logger.info(
+                            "Torrent '%s' (%s) already exists in Deluge, state=%s",
+                            title, info_hash, existing.get("state"),
+                        )
+                        return AddResult(
+                            AddResult.EXISTS,
+                            info_hash,
+                            state=existing.get("state"),
+                            progress=existing.get("progress"),
+                        )
+
+                # 2. Upload.
                 result = client.upload_torrent(
                     torrent_path=tmp_path,
                     torrent_options=torrent_options,
                 )
+                if not result or not result.result:
+                    logger.warning("Deluge responded but upload result was falsy: %s", result)
+                    return AddResult(
+                        AddResult.FAILED, info_hash,
+                        error=f"Deluge rejected the torrent: {getattr(result, 'message', None) or result}",
+                    )
+                added_hash = (
+                    info_hash if isinstance(result.result, bool) else str(result.result)
+                )
+
+                # 3. Verify the torrent is really there.
+                if added_hash:
+                    try:
+                        present = self._find_torrent(client, added_hash)
+                    except Exception as e:
+                        logger.warning(
+                            "Could not verify torrent %s in Deluge: %s", added_hash, e
+                        )
+                        present = {"state": None}
+                    if not present:
+                        logger.error(
+                            "Torrent '%s' (%s) not found in Deluge after upload",
+                            title, added_hash,
+                        )
+                        return AddResult(
+                            AddResult.FAILED, added_hash,
+                            error="Torrent not found in Deluge after upload",
+                        )
+                return AddResult(AddResult.ADDED, added_hash)
             finally:
                 try:
                     client.close_session()
                 except Exception as e:
                     logger.debug("Error closing Deluge session: %s", e)
-
-            if result and result.result:
-                if isinstance(result.result, bool):
-                    return f"torrent_{int(time.time())}"
-                return str(result.result)
-            else:
-                logger.warning(
-                    "Deluge responded but upload result was falsy: %s", result
-                )
-                return None
         except Exception as e:
             logger.error("Deluge upload exception for '%s': %s", title, e)
-            return None
+            return AddResult(AddResult.FAILED, info_hash, error=str(e))
         finally:
             if _os.path.exists(tmp_path):
                 _os.unlink(tmp_path)
@@ -183,94 +292,74 @@ class DelugeClient:
         torrent_bytes: bytes,
         title: str | None = None,
         torrent_url: str = "",
-    ) -> bool:
+    ) -> AddResult:
         """
         Upload torrent bytes to Deluge.
 
-        Checks Deluge access first. If inaccessible, adds to the upload queue
-        and retries up to max_retries with sleep between tries.
+        Checks Deluge access first. If inaccessible (or the upload fails), the
+        torrent is queued and retried up to max_retries with sleep between tries.
         """
-        # Try immediate upload if Deluge is accessible
-        if self.check_access():
-            info_hash = self._do_upload(torrent_bytes, title=title)
-            if info_hash:
-                if title:
+        queue_item: dict[str, Any] | None = None
+        last_error = "Deluge not accessible"
+
+        for attempt in range(1, self.max_retries + 1):
+            if attempt > 1:
+                if queue_item is None:
+                    queue_item = {
+                        "torrent_bytes": torrent_bytes,
+                        "title": title,
+                        "torrent_url": torrent_url,
+                        "added_at": time.time(),
+                        "attempts": 1,
+                    }
+                    self.upload_queue.append(queue_item)
+                    logger.warning(
+                        "Could not add '%s' to Deluge (%s). Queued; retrying "
+                        "(max %d tries, interval %ss)...",
+                        title or torrent_url, last_error, self.max_retries, self.retry_delay,
+                    )
+                time.sleep(self.retry_delay)
+                queue_item["attempts"] = attempt
+                logger.info(
+                    "Retrying Deluge access and upload for '%s' (try %d/%d)...",
+                    title or torrent_url, attempt, self.max_retries,
+                )
+
+            if not self.check_access():
+                last_error = "Deluge not accessible"
+                continue
+
+            result = self._do_upload(torrent_bytes, title=title)
+            if result:
+                if queue_item is not None and queue_item in self.upload_queue:
+                    self.upload_queue.remove(queue_item)
+                if result.status == AddResult.ADDED:
                     logger.info(
                         "Torrent successfully added to Deluge: %s (%s)",
-                        title,
-                        torrent_url,
+                        title or "", torrent_url,
                     )
-                else:
-                    logger.info("Torrent successfully added to Deluge: %s", torrent_url)
-                self._notify_status(title, "added", torrent_id=info_hash)
-                self.track_torrent(info_hash, title=title)
-                return True
-
-        # Deluge is not accessible or initial upload failed: add to queue and retry
-        queue_item: dict[str, Any] = {
-            "torrent_bytes": torrent_bytes,
-            "title": title,
-            "torrent_url": torrent_url,
-            "added_at": time.time(),
-            "attempts": 1,
-        }
-        self.upload_queue.append(queue_item)
-        logger.warning(
-            "Deluge is not accessible. Added '%s' to upload queue. Retrying upload (max %d tries, interval %ss)...",
-            title or torrent_url,
-            self.max_retries,
-            self.retry_delay,
-        )
-
-        for attempt in range(2, self.max_retries + 1):
-            time.sleep(self.retry_delay)
-            queue_item["attempts"] = attempt
-            logger.info(
-                "Retrying Deluge access and upload for '%s' (try %d/%d)...",
-                title or torrent_url,
-                attempt,
-                self.max_retries,
-            )
-            if self.check_access():
-                info_hash = self._do_upload(torrent_bytes, title=title)
-                if info_hash:
-                    if queue_item in self.upload_queue:
-                        self.upload_queue.remove(queue_item)
-                    if title:
-                        logger.info(
-                            "Torrent successfully added to Deluge: %s (%s)",
-                            title,
-                            torrent_url,
-                        )
-                    else:
-                        logger.info(
-                            "Torrent successfully added to Deluge: %s",
-                            torrent_url,
-                        )
-                    self._notify_status(title, "added", torrent_id=info_hash)
-                    self.track_torrent(info_hash, title=title)
-                    return True
+                    self._notify_status(title, "added", torrent_id=result.info_hash)
+                    if result.info_hash:
+                        self.track_torrent(result.info_hash, title=title)
+                return result
+            last_error = result.error or "Unknown error"
 
         # Exhausted all attempts
-        if queue_item in self.upload_queue:
+        if queue_item is not None and queue_item in self.upload_queue:
             self.upload_queue.remove(queue_item)
-        logger.error(
-            "Deluge was not accessible after %d tries for '%s'",
-            self.max_retries,
-            title or torrent_url,
-        )
-        self._notify_status(
-            title,
-            "fail",
-            details=f"Deluge not accessible after {self.max_retries} tries",
-        )
-        return False
+        if last_error == "Deluge not accessible":
+            details = f"Deluge not accessible after {self.max_retries} tries"
+        else:
+            details = f"{last_error} (after {self.max_retries} tries)"
+        logger.error("Failed to add '%s' to Deluge: %s", title or torrent_url, details)
+        self._notify_status(title, "fail", details=details)
+        return AddResult(AddResult.FAILED, error=details)
 
     def add_torrent_file(
         self,
         torrent_path: str,
         title: str | None = None,
-    ) -> bool:
+    ) -> AddResult:
         """
         Add a local .torrent file to Deluge with accessibility check and retries.
         """
@@ -280,7 +369,7 @@ class DelugeClient:
         except OSError as e:
             logger.error("Failed to read torrent file %s: %s", torrent_path, e)
             self._notify_status(title, "fail", details=f"Cannot read file: {e}")
-            return False
+            return AddResult(AddResult.FAILED, error=f"Cannot read file: {e}")
 
         display_title = title or os.path.basename(torrent_path)
         return self.upload_torrent_bytes(
@@ -294,7 +383,7 @@ class DelugeClient:
         torrent_url: str,
         lf_cookies: dict | None = None,
         title: str | None = None,
-    ) -> bool:
+    ) -> AddResult:
         """
         Download a .torrent file from *torrent_url* and add it to Deluge.
 
@@ -306,7 +395,8 @@ class DelugeClient:
             title: Optional episode or release title for logging.
 
         Returns:
-            ``True`` if the torrent was added successfully, ``False`` otherwise.
+            An :class:`AddResult`: ``added``, ``exists`` (already in Deluge,
+            nothing uploaded) or ``failed`` with an ``error`` reason.
         """
         # --- 1. Download the .torrent bytes from LostFilm ---
         try:
@@ -333,7 +423,13 @@ class DelugeClient:
         except requests.RequestException as e:
             logger.error("Failed to download torrent from %s: %s", torrent_url, e)
             self._notify_status(title, "fail", details=f"Download failed: {e}")
-            return False
+            return AddResult(AddResult.FAILED, error=f"Download failed: {e}")
+
+        if torrent_info_hash(torrent_bytes) is None:
+            details = "Downloaded file is not a valid torrent (LostFilm session expired?)"
+            logger.error("%s: %s", details, torrent_url)
+            self._notify_status(title, "fail", details=details)
+            return AddResult(AddResult.FAILED, error=details)
 
         # --- 2. Upload to Deluge with accessibility check and retry queue ---
         return self.upload_torrent_bytes(

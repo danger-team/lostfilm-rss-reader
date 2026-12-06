@@ -122,7 +122,9 @@ class TestSchedulerAutoDownload(_TmpDbCase):
 
         self._scheduler(downloader, notifier).check_once()
 
-        downloader.add_torrent_url.assert_called_once_with("u1080", {"uid": "1", "usess": "s"})
+        downloader.add_torrent_url.assert_called_once_with(
+            "u1080", {"uid": "1", "usess": "s"}, _episode().title
+        )
         note = notifier.send_episode_notification.call_args.kwargs["status_note"]
         self.assertIn("1080p", note)
         self.assertIn("✅", note)
@@ -137,6 +139,19 @@ class TestSchedulerAutoDownload(_TmpDbCase):
         self._scheduler(downloader, notifier).check_once()
 
         self.assertIn("❌", notifier.send_episode_notification.call_args.kwargs["status_note"])
+
+    def test_existing_torrent_reported(self):
+        from lostfilm.deluge import AddResult
+
+        self.storage.register_show(SHOW_ID, "x", "I Will Find You")
+        self.storage.set_favorite(SHOW_ID, True)
+        downloader = MagicMock()
+        downloader.add_torrent_url.return_value = AddResult(AddResult.EXISTS, "abc")
+        notifier = MagicMock()
+
+        self._scheduler(downloader, notifier).check_once()
+
+        self.assertIn("already in Deluge", notifier.send_episode_notification.call_args.kwargs["status_note"])
 
     def test_non_favorite_not_queued(self):
         downloader = MagicMock()
@@ -334,6 +349,29 @@ class TestDownloadCallback(unittest.TestCase):
         deluge.add_torrent_url.side_effect = RuntimeError("boom")
         status = self._run({"url": "https://x/ep.torrent"}, deluge)
         self.assertIn("Failed", status)
+
+    def test_already_exists_reported(self):
+        from lostfilm.deluge import AddResult
+
+        deluge = MagicMock()
+        deluge.add_torrent_url.return_value = AddResult(
+            AddResult.EXISTS, "h", state="Seeding", progress=100.0
+        )
+        status = self._run({"url": "https://x/ep.torrent", "title": "Ep 1"}, deluge)
+        self.assertEqual(status, "ℹ️ Already in Deluge: Ep 1 (Seeding, 100%)")
+
+    def test_failure_reason_shown(self):
+        from lostfilm.deluge import AddResult
+
+        deluge = MagicMock()
+        deluge.add_torrent_url.return_value = AddResult(
+            AddResult.FAILED, error="Torrent not found in Deluge after upload"
+        )
+        status = self._run({"url": "https://x/ep.torrent", "title": "Ep 1"}, deluge)
+        self.assertEqual(
+            status,
+            "❌ Failed to add to Deluge: Ep 1\nReason: Torrent not found in Deluge after upload",
+        )
 
     def test_plain_string_entry(self):
         deluge = MagicMock()

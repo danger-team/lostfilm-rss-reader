@@ -76,6 +76,34 @@ def replace_favorite_button(
     return InlineKeyboardMarkup(rows)
 
 
+def format_add_status(result: object, title: Optional[str]) -> str:
+    """Build the user-facing status line for an add-to-Deluge attempt.
+
+    *result* is an ``AddResult``, a plain bool (legacy clients) or the
+    exception raised by the add call.
+    """
+    name = f": {title}" if title else ""
+    status = getattr(result, "status", None)
+    if isinstance(result, BaseException):
+        return f"❌ Failed to add to Deluge{name}\nReason: {result}"
+    if status == "exists":
+        details = []
+        if getattr(result, "state", None):
+            details.append(str(result.state))  # type: ignore[attr-defined]
+        progress = getattr(result, "progress", None)
+        if isinstance(progress, (int, float)):
+            details.append(f"{progress:.0f}%")
+        suffix = f" ({', '.join(details)})" if details else ""
+        return f"ℹ️ Already in Deluge{name}{suffix}"
+    if result:
+        return f"✅ Added to Deluge{name}" if title else "✅ Added to Deluge!"
+    error = getattr(result, "error", None)
+    reason = f"\nReason: {error}" if error else ""
+    if title:
+        return f"❌ Failed to add to Deluge{name}{reason}"
+    return f"❌ Failed to add to Deluge.{reason}"
+
+
 class DownloadBot:
     """
     Runs a python-telegram-bot ``Application`` in a daemon thread.
@@ -185,8 +213,9 @@ class DownloadBot:
         )
 
         # Run the blocking Deluge call off the event loop thread
+        result: object
         try:
-            ok = await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 self.deluge.add_torrent_url,
                 torrent_url,
                 self.lf_cookies,
@@ -194,14 +223,9 @@ class DownloadBot:
             )
         except Exception as e:
             logger.error("Error adding torrent %s to Deluge: %s", torrent_url, e, exc_info=True)
-            ok = False
+            result = e
 
-        if ok:
-            status_text = f"✅ Added to Deluge: {title}" if title else "✅ Added to Deluge!"
-        else:
-            status_text = (
-                f"❌ Failed to add to Deluge: {title}" if title else "❌ Failed to add to Deluge."
-            )
+        status_text = format_add_status(result, title)
 
         # Reply to the notification message with a status line
         if query.message:

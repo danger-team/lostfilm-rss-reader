@@ -3,7 +3,10 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from lostfilm.deluge import DelugeClient
+from lostfilm.deluge import AddResult, DelugeClient, torrent_info_hash
+
+# Minimal valid single-file torrent.
+TORRENT = b"d8:announce3:url4:infod6:lengthi1e4:name1:a12:piece lengthi16384e6:pieces20:" + b"x" * 20 + b"ee"
 
 
 class TestDelugeAccessCheck(unittest.TestCase):
@@ -64,7 +67,7 @@ class TestDelugeUploadAndRetry(unittest.TestCase):
     @patch.object(DelugeClient, "_do_upload")
     def test_upload_success_first_try(self, mock_do_upload, mock_check_access):
         mock_check_access.return_value = True
-        mock_do_upload.return_value = "hash1234567890"
+        mock_do_upload.return_value = AddResult(AddResult.ADDED, "hash1234567890")
 
         ok = self.client.upload_torrent_bytes(
             torrent_bytes=b"torrent_data",
@@ -93,7 +96,7 @@ class TestDelugeUploadAndRetry(unittest.TestCase):
     ):
         # Try 1: inaccessible. Try 2: accessible.
         mock_check_access.side_effect = [False, True]
-        mock_do_upload.return_value = "hash_second_try"
+        mock_do_upload.return_value = AddResult(AddResult.ADDED, "hash_second_try")
 
         ok = self.client.upload_torrent_bytes(
             torrent_bytes=b"dummy_bytes",
@@ -119,7 +122,7 @@ class TestDelugeUploadAndRetry(unittest.TestCase):
     ):
         # Try 1: False, Try 2: False, Try 3: True
         mock_check_access.side_effect = [False, False, True]
-        mock_do_upload.return_value = "hash_third_try"
+        mock_do_upload.return_value = AddResult(AddResult.ADDED, "hash_third_try")
 
         ok = self.client.upload_torrent_bytes(
             torrent_bytes=b"dummy_bytes",
@@ -170,7 +173,7 @@ class TestDelugeUploadAndRetry(unittest.TestCase):
     ):
         mock_resp = MagicMock()
         mock_resp.raise_for_status.return_value = None
-        mock_resp.content = b"downloaded_torrent_bytes"
+        mock_resp.content = TORRENT
         mock_get.return_value = mock_resp
         mock_upload_bytes.return_value = True
 
@@ -188,7 +191,7 @@ class TestDelugeUploadAndRetry(unittest.TestCase):
             timeout=30,
         )
         mock_upload_bytes.assert_called_once_with(
-            torrent_bytes=b"downloaded_torrent_bytes",
+            torrent_bytes=TORRENT,
             title="The Bear S03E01",
             torrent_url="https://example.com/ep.torrent",
         )
@@ -347,3 +350,101 @@ class TestTelegramNotifierStatusUpdates(unittest.TestCase):
         payload = mock_post.call_args[1]["data"]
         self.assertIn("Torrent fail", payload["text"])
         self.assertIn("Timeout", payload["text"])
+
+
+class TestTorrentInfoHash(unittest.TestCase):
+    def test_hash_of_info_dict(self):
+        import hashlib
+
+        start = TORRENT.index(b"4:info") + len(b"4:info")
+        expected = hashlib.sha1(TORRENT[start:-1]).hexdigest()
+        self.assertEqual(torrent_info_hash(TORRENT), expected)
+
+    def test_not_a_torrent(self):
+        self.assertIsNone(torrent_info_hash(b"<html>login</html>"))
+        self.assertIsNone(torrent_info_hash(b"d4:infod"))
+        self.assertIsNone(torrent_info_hash(b""))
+
+
+@patch("deluge_web_client.DelugeWebClient")
+class TestDelugeDoUploadVerification(unittest.TestCase):
+    """_do_upload checks Deluge before and after uploading."""
+
+    def setUp(self):
+        self.client = DelugeClient(url="http://deluge:8112", password="pw")
+        self.hash = torrent_info_hash(TORRENT)
+
+    def _web(self, cls, statuses):
+        web = MagicMock()
+        cls.return_value = web
+        web.login.return_value = MagicMock(result=True)
+        web.get_torrent_status.side_effect = [MagicMock(result=s) for s in statuses]
+        web.upload_torrent.return_value = MagicMock(result=self.hash)
+        return web
+
+    def test_existing_torrent_is_not_uploaded(self, cls):
+        web = self._web(cls, [{"name": "a", "state": "Seeding", "progress": 100.0}])
+        result = self.client._do_upload(TORRENT, title="Ep")
+        self.assertEqual(result.status, AddResult.EXISTS)
+        self.assertEqual(result.state, "Seeding")
+        self.assertTrue(result)
+        web.upload_torrent.assert_not_called()
+
+    def test_new_torrent_uploaded_and_verified(self, cls):
+        web = self._web(cls, [{}, {"name": "a", "state": "Downloading", "progress": 0.0}])
+        result = self.client._do_upload(TORRENT, title="Ep")
+        self.assertEqual(result.status, AddResult.ADDED)
+        self.assertEqual(result.info_hash, self.hash)
+        web.upload_torrent.assert_called_once()
+        self.assertEqual(web.get_torrent_status.call_count, 2)
+
+    def test_missing_after_upload_is_failure(self, cls):
+        self._web(cls, [{}, {}])
+        result = self.client._do_upload(TORRENT, title="Ep")
+        self.assertEqual(result.status, AddResult.FAILED)
+        self.assertFalse(result)
+        self.assertIn("not found in Deluge", result.error)
+
+    def test_upload_error_reported(self, cls):
+        web = self._web(cls, [{}])
+        web.upload_torrent.side_effect = RuntimeError("disk full")
+        result = self.client._do_upload(TORRENT, title="Ep")
+        self.assertFalse(result)
+        self.assertEqual(result.error, "disk full")
+
+
+class TestUploadTorrentBytesResults(unittest.TestCase):
+    def setUp(self):
+        self.notifier = MagicMock()
+        self.client = DelugeClient(
+            url="http://deluge:8112", password="pw", notifier=self.notifier,
+            max_retries=2, retry_delay=0.001,
+        )
+
+    @patch.object(DelugeClient, "check_access", return_value=True)
+    @patch.object(DelugeClient, "_do_upload")
+    def test_exists_not_tracked_or_announced(self, mock_do_upload, _):
+        mock_do_upload.return_value = AddResult(AddResult.EXISTS, "h")
+        result = self.client.upload_torrent_bytes(TORRENT, title="Ep")
+        self.assertEqual(result.status, AddResult.EXISTS)
+        self.assertEqual(self.client.tracked_torrents, {})
+        self.notifier.send_torrent_status_update.assert_not_called()
+
+    @patch.object(DelugeClient, "check_access", return_value=True)
+    @patch.object(DelugeClient, "_do_upload")
+    @patch("time.sleep")
+    def test_upload_error_reason_propagated(self, _sleep, mock_do_upload, _):
+        mock_do_upload.return_value = AddResult(AddResult.FAILED, error="disk full")
+        result = self.client.upload_torrent_bytes(TORRENT, title="Ep")
+        self.assertFalse(result)
+        self.assertEqual(result.error, "disk full (after 2 tries)")
+        self.notifier.send_torrent_status_update.assert_called_once_with(
+            title="Ep", status="fail", details="disk full (after 2 tries)"
+        )
+
+    @patch("lostfilm.deluge.requests.get")
+    def test_add_torrent_url_rejects_non_torrent(self, mock_get):
+        mock_get.return_value = MagicMock(content=b"<html>please log in</html>")
+        result = self.client.add_torrent_url("https://x/ep.torrent", title="Ep")
+        self.assertFalse(result)
+        self.assertIn("not a valid torrent", result.error)

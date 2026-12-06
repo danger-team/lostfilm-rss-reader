@@ -98,9 +98,14 @@ class Scheduler:
         quality, url = picked
 
         logger.info("Auto-downloading favourite episode %s (%s)", episode.title, quality)
-        if self.downloader.add_torrent_url(url, self.lf_cookies):
+        result = self.downloader.add_torrent_url(url, self.lf_cookies, episode.title)
+        if getattr(result, "status", None) == "exists":
+            return f"⭐ Favourite show — {quality} is already in Deluge ℹ️"
+        if result:
             return f"⭐ Favourite show — {quality} added to Deluge automatically ✅"
-        return f"⭐ Favourite show — failed to add {quality} to Deluge ❌"
+        error = getattr(result, "error", None)
+        reason = f": {error}" if error else ""
+        return f"⭐ Favourite show — failed to add {quality} to Deluge ❌{reason}"
 
     def _process_new_episode(self, episode: Episode) -> None:
         """Auto-download (if favourite) and notify about a single new episode."""
