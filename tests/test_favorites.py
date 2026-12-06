@@ -328,7 +328,7 @@ class TestDownloadCallback(unittest.TestCase):
         upd = _update("dl:abc123")
         upd.callback_query.message.reply_text = AsyncMock()
         asyncio.run(bot._handle_callback(upd, None))
-        self.assertNotIn("abc123", pending)
+        self.assertIn("abc123", pending)  # links are reusable until they expire
         return upd.callback_query.message.reply_text.call_args.args[0]
 
     def test_dict_entry_added(self):

@@ -2,10 +2,11 @@
 
 import json
 import sqlite3
-from datetime import datetime
+from collections.abc import Iterator, MutableMapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from lostfilm.models import Episode
 
@@ -68,6 +69,21 @@ class Storage:
                     favorited_at TEXT
                 )
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS download_links (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    title TEXT,
+                    quality TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_download_links_created_at "
+                "ON download_links (created_at)"
             )
             try:
                 conn.execute("ALTER TABLE episodes ADD COLUMN qualities TEXT DEFAULT '{}'")
@@ -241,3 +257,108 @@ class Storage:
                 """
             ).fetchall()
             return [self._row_to_show(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Download links (short callback ID -> torrent URL)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _utc_iso(dt: datetime) -> str:
+        return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+    def save_download_link(
+        self,
+        link_id: str,
+        url: str,
+        title: Optional[str] = None,
+        quality: Optional[str] = None,
+    ) -> None:
+        """Store (or overwrite) the torrent URL behind a download button ID."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO download_links (id, url, title, quality, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (link_id, url, title, quality, self._utc_iso(datetime.now(timezone.utc))),
+            )
+            conn.commit()
+
+    def get_download_link(
+        self, link_id: str, max_age: Optional[timedelta] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Return ``{"url", "title", "quality"}`` for an ID, or None if unknown/expired."""
+        query = "SELECT url, title, quality FROM download_links WHERE id = ?"
+        params: list = [link_id]
+        if max_age is not None:
+            query += " AND created_at >= ?"
+            params.append(self._utc_iso(datetime.now(timezone.utc) - max_age))
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(query, params).fetchone()
+        if not row:
+            return None
+        return {"url": row[0], "title": row[1], "quality": row[2]}
+
+    def delete_download_link(self, link_id: str) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute("DELETE FROM download_links WHERE id = ?", (link_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def list_download_link_ids(self, max_age: Optional[timedelta] = None) -> List[str]:
+        query = "SELECT id FROM download_links"
+        params: list = []
+        if max_age is not None:
+            query += " WHERE created_at >= ?"
+            params.append(self._utc_iso(datetime.now(timezone.utc) - max_age))
+        with sqlite3.connect(self.db_path) as conn:
+            return [r[0] for r in conn.execute(query, params).fetchall()]
+
+    def purge_download_links(self, older_than: timedelta) -> int:
+        """Delete download links older than *older_than*. Returns rows removed."""
+        cutoff = self._utc_iso(datetime.now(timezone.utc) - older_than)
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute("DELETE FROM download_links WHERE created_at < ?", (cutoff,))
+            conn.commit()
+            return cursor.rowcount
+
+
+DOWNLOAD_LINK_TTL = timedelta(days=30)
+
+
+class DownloadLinks(MutableMapping):
+    """
+    Dict-like, database-backed map of download button IDs to torrent info
+    (``{"url", "title", "quality"}``), so buttons keep working across restarts.
+
+    Entries older than *ttl* are invisible and are purged whenever a new link
+    is stored.
+    """
+
+    def __init__(self, storage: Storage, ttl: timedelta = DOWNLOAD_LINK_TTL) -> None:
+        self.storage = storage
+        self.ttl = ttl
+
+    def __setitem__(self, link_id: str, entry: Any) -> None:
+        if isinstance(entry, dict):
+            url, title, quality = entry.get("url", ""), entry.get("title"), entry.get("quality")
+        else:
+            url, title, quality = str(entry), None, None
+        self.storage.purge_download_links(self.ttl)
+        self.storage.save_download_link(link_id, url, title, quality)
+
+    def __getitem__(self, link_id: str) -> Dict[str, Any]:
+        entry = self.storage.get_download_link(link_id, max_age=self.ttl)
+        if entry is None:
+            raise KeyError(link_id)
+        return entry
+
+    def __delitem__(self, link_id: str) -> None:
+        if not self.storage.delete_download_link(link_id):
+            raise KeyError(link_id)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.storage.list_download_link_ids(max_age=self.ttl))
+
+    def __len__(self) -> int:
+        return len(self.storage.list_download_link_ids(max_age=self.ttl))

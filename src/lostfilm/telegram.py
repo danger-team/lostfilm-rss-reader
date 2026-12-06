@@ -6,6 +6,7 @@ import os
 import re
 import urllib.parse
 import uuid
+from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import requests
@@ -39,7 +40,7 @@ class TelegramNotifier:
         self,
         bot_token: Optional[str],
         chat_id: Optional[str],
-        pending_downloads: Optional[Dict[str, str]] = None,
+        pending_downloads: Optional[MutableMapping[str, Any]] = None,
         storage: Optional["Storage"] = None,
     ):
         """
@@ -54,7 +55,9 @@ class TelegramNotifier:
             bot_token: The Telegram bot token.
             chat_id: The chat ID to send notifications to.  Pass ``None`` to
                      let the notifier discover it automatically.
-            pending_downloads: Shared dict mapping short UUIDs to download info.
+            pending_downloads: Mapping of short button IDs to download info
+                               (a ``DownloadLinks`` in production, so it is
+                               persisted in the database).
                                When provided, episode notifications will include
                                inline "Send to Deluge" buttons.
             storage: Optional Storage used to register shows and add a
@@ -66,8 +69,8 @@ class TelegramNotifier:
         self.bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN") or None
         self.chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID") or None
 
-        # Shared dict populated here, consumed by the bot callback handler.
-        self.pending_downloads: Dict[str, Any] = (
+        # Written here, read by the bot callback handler.
+        self.pending_downloads: MutableMapping[str, Any] = (
             pending_downloads if pending_downloads is not None else {}
         )
 

@@ -5,7 +5,8 @@ import html
 import logging
 import re
 import threading
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from collections.abc import MutableMapping
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import NetworkError
@@ -129,7 +130,7 @@ class DownloadBot:
         self,
         bot_token: str,
         deluge_client: Optional["DelugeClient"],
-        pending_downloads: Dict[str, str],
+        pending_downloads: MutableMapping[str, Any],
         lf_cookies: Optional[Dict[str, str]] = None,
         storage: Optional["Storage"] = None,
         allowed_chat_id: Optional[Union[int, str]] = None,
@@ -176,10 +177,12 @@ class DownloadBot:
 
         uuid = data[len(self.CALLBACK_PREFIX):]
 
-        raw_entry = self.pending.pop(uuid, None)
+        # Links stay valid until they expire (DownloadLinks TTL); clicking
+        # again is harmless since already-added torrents are detected.
+        raw_entry = self.pending.get(uuid)
         if not raw_entry:
             logger.warning("Callback for unknown/expired uuid=%s", uuid)
-            await query.answer("❌ Link expired or already used.", show_alert=True)
+            await query.answer("❌ Download link expired.", show_alert=True)
             return
 
         # Acknowledge immediately so Telegram removes the loading spinner.

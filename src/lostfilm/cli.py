@@ -209,9 +209,11 @@ def start_scheduler(
         client = LostFilmClient(uid=uid, usess=usess)
         storage = Storage(db_path=db_path)
 
-        # Shared dict: short_uuid -> torrent_url, populated by TelegramNotifier,
-        # consumed by the DownloadBot callback handler.
-        pending_downloads: dict = {}
+        # Download button ID -> torrent info, stored in the database so buttons
+        # survive restarts. Written by TelegramNotifier, read by DownloadBot.
+        from lostfilm.storage import DownloadLinks
+
+        pending_downloads = DownloadLinks(storage)
 
         # Initialize Telegram Notifier
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
