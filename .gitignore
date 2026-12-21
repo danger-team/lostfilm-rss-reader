@@ -24,6 +24,7 @@ wheels/
 .installed.cfg
 *.egg
 *.db
+*.logs
 
 # Virtual environments
 venv/
