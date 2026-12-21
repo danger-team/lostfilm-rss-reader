@@ -18,7 +18,14 @@ from telegram.ext import (
     filters,
 )
 
-from lostfilm.telegram import FAV_ADD_PREFIX, FAV_REMOVE_PREFIX, favorite_button
+from lostfilm.telegram import (
+    FAV_ADD_PREFIX,
+    FAV_REMOVE_PREFIX,
+    MUTE_ADD_PREFIX,
+    MUTE_REMOVE_PREFIX,
+    favorite_button,
+    mute_button,
+)
 
 if TYPE_CHECKING:
     from lostfilm.deluge import DelugeClient
@@ -28,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 # Callback data for the "remove" buttons of the /favourites list.
 FAV_LIST_REMOVE_PREFIX = "favdel:"
+# Callback data for the "unmute" buttons of the /muted list.
+MUTE_LIST_REMOVE_PREFIX = "mutedel:"
 
 
 def build_favorites_view(shows: List["Show"]) -> tuple[str, Optional[InlineKeyboardMarkup]]:
@@ -53,6 +62,52 @@ def build_favorites_view(shows: List["Show"]) -> tuple[str, Optional[InlineKeybo
         )
     lines += ["", "Tap a button to remove a show from favourites."]
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def build_muted_view(shows: List["Show"]) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    """Render the /muted message text and its unmute keyboard."""
+    if not shows:
+        return (
+            "No shows are muted.\n\n"
+            "Tap <b>🔕 Skip notifications for this show</b> under a "
+            "new-episode notification to stop getting notified about a show.",
+            None,
+        )
+
+    lines = [f"🔕 <b>Muted shows ({len(shows)})</b>", ""]
+    rows = []
+    for i, show in enumerate(shows, start=1):
+        lines.append(f"{i}. {html.escape(show.display_name)}")
+        label = show.name_ru or show.name_en or show.id
+        if len(label) > 40:
+            label = label[:39] + "…"
+        rows.append(
+            [InlineKeyboardButton(f"🔔 {label}", callback_data=f"{MUTE_LIST_REMOVE_PREFIX}{show.id}")]
+        )
+    lines += ["", "Tap a button to unmute a show."]
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def replace_mute_button(
+    markup: Optional[InlineKeyboardMarkup], show_id: str, is_muted: bool
+) -> InlineKeyboardMarkup:
+    """Return *markup* with the mute toggle for *show_id* updated."""
+    new_button = InlineKeyboardButton(**mute_button(show_id, is_muted))
+    rows: List[List[InlineKeyboardButton]] = []
+    replaced = False
+    for row in (markup.inline_keyboard if markup else ()):
+        new_row = []
+        for button in row:
+            data = button.callback_data if isinstance(button.callback_data, str) else ""
+            if data.startswith((MUTE_ADD_PREFIX, MUTE_REMOVE_PREFIX)):
+                new_row.append(new_button)
+                replaced = True
+            else:
+                new_row.append(button)
+        rows.append(new_row)
+    if not replaced:
+        rows.append([new_button])
+    return InlineKeyboardMarkup(rows)
 
 
 def replace_favorite_button(
@@ -326,6 +381,94 @@ class DownloadBot:
         except Exception as e:
             logger.debug("Could not refresh favourites list: %s", e)
 
+    # ------------------------------------------------------------------
+    # Muted shows (skip-notification list)
+    # ------------------------------------------------------------------
+
+    async def _handle_mute_toggle(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle 🔕 toggle buttons attached to episode notifications."""
+        query = update.callback_query
+        if query is None:
+            return
+        if not self._is_allowed(update):
+            await query.answer("⛔ Not allowed.", show_alert=True)
+            return
+        if self.storage is None:
+            await query.answer("❌ Muting is not available.", show_alert=True)
+            return
+
+        data: str = query.data or ""
+        make_muted = data.startswith(MUTE_ADD_PREFIX)
+        show_id = data.split(":", 1)[1]
+
+        show = await asyncio.to_thread(self.storage.get_show, show_id)
+        if show is None:
+            await query.answer("❌ Unknown show.", show_alert=True)
+            return
+
+        await asyncio.to_thread(self.storage.set_muted, show_id, make_muted)
+        logger.info(
+            "Show %s (%s) %s muted list", show.display_name, show_id,
+            "added to" if make_muted else "removed from",
+        )
+
+        if make_muted:
+            await query.answer(
+                f"🔕 {show.display_name} muted. Use /muted to manage the list.",
+                show_alert=True,
+            )
+        else:
+            await query.answer(f"🔔 {show.display_name} unmuted.")
+
+        try:
+            markup = query.message.reply_markup if query.message else None
+            await query.edit_message_reply_markup(
+                reply_markup=replace_mute_button(markup, show_id, make_muted)
+            )
+        except Exception as e:
+            logger.debug("Could not update mute button: %s", e)
+
+    async def _handle_list_muted(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/muted — show the list of muted shows with unmute buttons."""
+        message = update.effective_message
+        if message is None or self.storage is None:
+            return
+        shows = await asyncio.to_thread(self.storage.list_muted)
+        text, markup = build_muted_view(shows)
+        await message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+    async def _handle_muted_remove(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Unmute a show via the /muted list and refresh it."""
+        query = update.callback_query
+        if query is None:
+            return
+        if not self._is_allowed(update):
+            await query.answer("⛔ Not allowed.", show_alert=True)
+            return
+        if self.storage is None:
+            await query.answer("❌ Muting is not available.", show_alert=True)
+            return
+
+        show_id = (query.data or "")[len(MUTE_LIST_REMOVE_PREFIX):]
+        show = await asyncio.to_thread(self.storage.get_show, show_id)
+        await asyncio.to_thread(self.storage.set_muted, show_id, False)
+        name = show.display_name if show else "Show"
+        await query.answer(f"🔔 {name} unmuted.")
+        logger.info("Show %s unmuted via list", show_id)
+
+        shows = await asyncio.to_thread(self.storage.list_muted)
+        text, markup = build_muted_view(shows)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        except Exception as e:
+            logger.debug("Could not refresh muted list: %s", e)
+
     async def _handle_help(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -338,7 +481,10 @@ class DownloadBot:
             "mark a show as favourite.\n"
             "• New episodes of favourite shows are added to the Deluge "
             "download queue automatically.\n"
-            "• /favourites — list favourite shows and remove them.",
+            "• /favourites — list favourite shows and remove them.\n"
+            "• Tap <b>🔕 Skip notifications for this show</b> to stop "
+            "notifications about a show.\n"
+            "• /muted — list muted shows and unmute them.",
             parse_mode="HTML",
         )
 
@@ -364,6 +510,16 @@ class DownloadBot:
         app.add_handler(
             CallbackQueryHandler(self._handle_list_remove, pattern=rf"^{FAV_LIST_REMOVE_PREFIX}")
         )
+        app.add_handler(
+            CallbackQueryHandler(
+                self._handle_mute_toggle,
+                pattern=f"^(?:{re.escape(MUTE_ADD_PREFIX)}|{re.escape(MUTE_REMOVE_PREFIX)})",
+            )
+        )
+        app.add_handler(
+            CallbackQueryHandler(self._handle_muted_remove, pattern=rf"^{MUTE_LIST_REMOVE_PREFIX}")
+        )
+        app.add_handler(CommandHandler("muted", self._handle_list_muted, filters=chat_filter))
         app.add_handler(
             CommandHandler(["favourites", "favorites"], self._handle_list_favorites, filters=chat_filter)
         )
@@ -416,6 +572,7 @@ class DownloadBot:
             await app.bot.set_my_commands(
                 [
                     BotCommand("favourites", "List favourite shows"),
+                    BotCommand("muted", "List muted shows (no notifications)"),
                     BotCommand("help", "How to use the bot"),
                 ]
             )

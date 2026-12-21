@@ -132,6 +132,17 @@ class Scheduler:
         reason = f": {error}" if error else ""
         return f"⭐ Favourite show — failed to add {quality} to Deluge ❌{reason}"
 
+    def _is_muted(self, episode: Episode) -> bool:
+        """True if the episode's show is in the skip-notification list."""
+        show = show_from_title(episode.title)
+        if not show:
+            return False
+        try:
+            return self.storage.is_muted(show[0])
+        except Exception as e:
+            logger.warning("Could not check muted state for %s: %s", episode.title, e)
+            return False
+
     def _process_new_episode(self, episode: Episode) -> None:
         """Auto-download (if favourite) and notify about a single new episode."""
         status_note = None
@@ -139,6 +150,10 @@ class Scheduler:
             status_note = self._auto_download(episode)
         except Exception as e:
             logger.error("Auto-download failed for %s: %s", episode.title, e)
+
+        if self._is_muted(episode):
+            logger.info("Skipping notification for muted show episode %s", episode.title)
+            return
 
         if self.notifier:
             try:

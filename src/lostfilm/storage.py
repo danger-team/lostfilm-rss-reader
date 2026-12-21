@@ -20,6 +20,8 @@ class Show:
     name_en: str
     favorite: bool = False
     favorited_at: Optional[str] = None
+    muted: bool = False
+    muted_at: Optional[str] = None
 
     @property
     def display_name(self) -> str:
@@ -66,7 +68,9 @@ class Storage:
                     name_ru TEXT NOT NULL DEFAULT '',
                     name_en TEXT NOT NULL DEFAULT '',
                     favorite INTEGER NOT NULL DEFAULT 0,
-                    favorited_at TEXT
+                    favorited_at TEXT,
+                    muted INTEGER NOT NULL DEFAULT 0,
+                    muted_at TEXT
                 )
                 """
             )
@@ -89,6 +93,14 @@ class Storage:
                 conn.execute("ALTER TABLE episodes ADD COLUMN qualities TEXT DEFAULT '{}'")
             except sqlite3.OperationalError:
                 pass  # Column already exists
+            for ddl in (
+                "ALTER TABLE shows ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE shows ADD COLUMN muted_at TEXT",
+            ):
+                try:
+                    conn.execute(ddl)
+                except sqlite3.OperationalError:
+                    pass  # Column already exists
             conn.commit()
 
     def store_episode(self, episode: Episode) -> bool:
@@ -197,6 +209,8 @@ class Storage:
             name_en=row[2],
             favorite=bool(row[3]),
             favorited_at=row[4],
+            muted=bool(row[5]),
+            muted_at=row[6],
         )
 
     def register_show(self, show_id: str, name_ru: str, name_en: str) -> None:
@@ -217,7 +231,7 @@ class Storage:
         """Return a show by ID, or None if unknown."""
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
-                "SELECT id, name_ru, name_en, favorite, favorited_at FROM shows WHERE id = ?",
+                "SELECT id, name_ru, name_en, favorite, favorited_at, muted, muted_at FROM shows WHERE id = ?",
                 (show_id,),
             ).fetchone()
             return self._row_to_show(row) if row else None
@@ -251,8 +265,44 @@ class Storage:
         with sqlite3.connect(self.db_path) as conn:
             rows = conn.execute(
                 """
-                SELECT id, name_ru, name_en, favorite, favorited_at FROM shows
+                SELECT id, name_ru, name_en, favorite, favorited_at, muted, muted_at FROM shows
                 WHERE favorite = 1
+                ORDER BY COALESCE(NULLIF(name_ru, ''), name_en) COLLATE NOCASE
+                """
+            ).fetchall()
+            return [self._row_to_show(r) for r in rows]
+
+    def set_muted(self, show_id: str, muted: bool) -> bool:
+        """
+        Add or remove a show from the skip-notification list.
+
+        Returns:
+            True if the show exists (and was updated), False if it is unknown.
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "UPDATE shows SET muted = ?, muted_at = ? WHERE id = ?",
+                (
+                    1 if muted else 0,
+                    datetime.now().isoformat() if muted else None,
+                    show_id,
+                ),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def is_muted(self, show_id: str) -> bool:
+        """Return True if notifications for the show are skipped."""
+        show = self.get_show(show_id)
+        return bool(show and show.muted)
+
+    def list_muted(self) -> List[Show]:
+        """Return all shows in the skip-notification list, sorted by name."""
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, name_ru, name_en, favorite, favorited_at, muted, muted_at FROM shows
+                WHERE muted = 1
                 ORDER BY COALESCE(NULLIF(name_ru, ''), name_en) COLLATE NOCASE
                 """
             ).fetchall()

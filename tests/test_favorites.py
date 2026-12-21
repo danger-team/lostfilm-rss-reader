@@ -181,6 +181,62 @@ class TestSchedulerAutoDownload(_TmpDbCase):
         notifier.send_episode_notification.assert_called_once()
 
 
+class TestMutedShows(_TmpDbCase):
+    def test_set_and_list_muted(self):
+        self.storage.register_show(SHOW_ID, "Я тебя отыщу", "I Will Find You")
+        self.assertFalse(self.storage.is_muted(SHOW_ID))
+        self.assertTrue(self.storage.set_muted(SHOW_ID, True))
+        self.assertTrue(self.storage.is_muted(SHOW_ID))
+        self.assertEqual([s.id for s in self.storage.list_muted()], [SHOW_ID])
+        self.storage.set_muted(SHOW_ID, False)
+        self.assertEqual(self.storage.list_muted(), [])
+        self.assertFalse(self.storage.set_muted("nope", True))
+
+    def test_register_keeps_muted_flag(self):
+        self.storage.register_show(SHOW_ID, "a", "b")
+        self.storage.set_muted(SHOW_ID, True)
+        self.storage.register_show(SHOW_ID, "c", "d")
+        self.assertTrue(self.storage.is_muted(SHOW_ID))
+
+    def test_muted_episode_not_notified(self):
+        self.storage.register_show(SHOW_ID, "x", "I Will Find You")
+        self.storage.set_muted(SHOW_ID, True)
+        client = MagicMock()
+        client.fetch_favorites_feed.return_value = [_episode()]
+        notifier = MagicMock()
+        Scheduler(client, self.storage, notifier=notifier).check_once()
+        notifier.send_episode_notification.assert_not_called()
+
+    def test_muted_favorite_still_downloaded(self):
+        self.storage.register_show(SHOW_ID, "x", "I Will Find You")
+        self.storage.set_favorite(SHOW_ID, True)
+        self.storage.set_muted(SHOW_ID, True)
+        client = MagicMock()
+        client.fetch_favorites_feed.return_value = [_episode()]
+        downloader = MagicMock()
+        downloader.add_torrent_url.return_value = True
+        notifier = MagicMock()
+        Scheduler(client, self.storage, notifier=notifier, downloader=downloader).check_once()
+        downloader.add_torrent_url.assert_called_once()
+        notifier.send_episode_notification.assert_not_called()
+
+    def test_keyboard_has_mute_button(self):
+        with patch("lostfilm.telegram.requests.get"):
+            n = TelegramNotifier(bot_token="fake", chat_id="1", storage=self.storage)
+        n._find_show_info = MagicMock(return_value=(None, None))
+        data = [b["callback_data"] for r in n._build_inline_keyboard(_episode())["inline_keyboard"] for b in r]
+        self.assertIn(f"mute+:{SHOW_ID}", data)
+
+    def test_muted_view(self):
+        from lostfilm.bot import build_muted_view
+        from lostfilm.storage import Show
+        text, markup = build_muted_view([])
+        self.assertIsNone(markup)
+        text, markup = build_muted_view([Show(id="a1", name_ru="Ру", name_en="En", muted=True)])
+        self.assertIn("Ру (En)", text)
+        self.assertEqual(markup.inline_keyboard[0][0].callback_data, "mutedel:a1")
+
+
 class TestNotifierFavoriteButton(_TmpDbCase):
     def _notifier(self):
         with patch("lostfilm.telegram.requests.get"):

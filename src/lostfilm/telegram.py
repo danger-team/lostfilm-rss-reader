@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 # Callback-data prefixes shared with lostfilm.bot
 FAV_ADD_PREFIX = "fav+:"
 FAV_REMOVE_PREFIX = "fav-:"
+MUTE_ADD_PREFIX = "mute+:"
+MUTE_REMOVE_PREFIX = "mute-:"
 
 
 def favorite_button(show_id: str, is_favorite: bool) -> Dict[str, str]:
@@ -31,6 +33,13 @@ def favorite_button(show_id: str, is_favorite: bool) -> Dict[str, str]:
     if is_favorite:
         return {"text": "★ In favourites (tap to remove)", "callback_data": f"{FAV_REMOVE_PREFIX}{show_id}"}
     return {"text": "☆ Add show to favourites", "callback_data": f"{FAV_ADD_PREFIX}{show_id}"}
+
+
+def mute_button(show_id: str, is_muted: bool) -> Dict[str, str]:
+    """Inline button that toggles a show's skip-notification state."""
+    if is_muted:
+        return {"text": "🔕 Muted (tap to unmute)", "callback_data": f"{MUTE_REMOVE_PREFIX}{show_id}"}
+    return {"text": "🔕 Skip notifications for this show", "callback_data": f"{MUTE_ADD_PREFIX}{show_id}"}
 
 
 class TelegramNotifier:
@@ -238,8 +247,8 @@ class TelegramNotifier:
         ``self.pending_downloads`` so the callback data stays under Telegram's
         64-byte limit.
 
-        When a Storage is configured, a "favourite" toggle button for the
-        episode's show is appended as the last row.
+        When a Storage is configured, "mute" and "favourite" toggle buttons for the
+        episode's show are appended as the last rows.
 
         Returns the ``reply_markup`` dict, or ``None`` if there are no buttons.
         """
@@ -264,6 +273,8 @@ class TelegramNotifier:
                 try:
                     self.storage.register_show(show_id, name_ru, name_en)
                     is_fav = self.storage.is_favorite(show_id)
+                    is_muted = self.storage.is_muted(show_id)
+                    buttons.append([mute_button(show_id, is_muted)])
                     buttons.append([favorite_button(show_id, is_fav)])
                 except Exception as e:
                     logger.warning("Could not register show for %s: %s", episode.title, e)
