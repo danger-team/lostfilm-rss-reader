@@ -28,6 +28,14 @@ class ServerError(LostFilmError):
         super().__init__(self.message)
 
 
+class NetworkUnavailableError(LostFilmError):
+    """Raised when the server cannot be reached (DNS failure, no connection, timeout)."""
+
+    def __init__(self, message: str = "Network is unavailable."):
+        self.message = message
+        super().__init__(self.message)
+
+
 class RateLimitError(LostFilmError):
     """Raised when requests are made too frequently."""
 

@@ -9,6 +9,7 @@ import requests
 from lostfilm.exceptions import (
     AuthenticationError,
     LostFilmError,
+    NetworkUnavailableError,
     ParseError,
     ServerError,
 )
@@ -96,6 +97,7 @@ class LostFilmClient:
             ServerError: On HTTP 503 or other server errors
             LostFilmError: On other errors
         """
+        previous_request_time = self._last_request_time.get(endpoint)
         self._check_rate_limit(endpoint)
 
         try:
@@ -114,6 +116,18 @@ class LostFilmClient:
             response.raise_for_status()
 
             return response.content
+
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        ) as e:
+            # The request never reached the server: don't let it count against
+            # the rate limit, so a retry after the outage is not blocked.
+            if previous_request_time is None:
+                self._last_request_time.pop(endpoint, None)
+            else:
+                self._last_request_time[endpoint] = previous_request_time
+            raise NetworkUnavailableError(f"Network error: {e}") from e
 
         except requests.exceptions.RequestException as e:
             if isinstance(e, (AuthenticationError, ServerError)):

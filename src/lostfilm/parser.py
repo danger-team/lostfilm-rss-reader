@@ -1,6 +1,7 @@
 """RSS feed parsing logic."""
 
 import hashlib
+import html.entities
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -27,8 +28,13 @@ def parse_rss_feed(xml_content: Union[str, bytes]) -> List[Episode]:
     """
     try:
         root = ET.fromstring(xml_content)
-    except ET.ParseError as e:
-        raise ParseError(f"Failed to parse XML: {e}") from e
+    except ET.ParseError:
+        # The feed sometimes contains HTML entities (&nbsp;) or bare '&'
+        # that are invalid XML; sanitize and retry before giving up.
+        try:
+            root = ET.fromstring(_sanitize_xml(xml_content))
+        except ET.ParseError as e:
+            raise ParseError(f"Failed to parse XML: {e}") from e
 
     episodes_by_title = {}
     namespace = {"": "http://www.w3.org/2005/Atom"}
@@ -123,6 +129,34 @@ def parse_rss_feed(xml_content: Union[str, bytes]) -> List[Episode]:
         raise ParseError("No valid episodes found in RSS feed")
 
     return list(episodes_by_title.values())
+
+
+_XML_ENTITIES = {"amp", "lt", "gt", "quot", "apos"}
+_ENTITY_RE = re.compile(r"&(#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);?")
+
+
+def _sanitize_xml(xml_content: Union[str, bytes]) -> bytes:
+    """Replace HTML-only entities and bare ampersands so the XML is well-formed."""
+    text = (
+        xml_content.decode("utf-8", errors="replace")
+        if isinstance(xml_content, bytes)
+        else xml_content
+    )
+    # Drop the encoding declaration: the text is re-encoded as UTF-8 below.
+    text = re.sub(r"^\s*<\?xml[^>]*\?>", '<?xml version="1.0" encoding="UTF-8"?>', text)
+
+    def repl(m: re.Match) -> str:
+        name = m.group(1)
+        if name.startswith("#") or name in _XML_ENTITIES:
+            return m.group(0) if m.group(0).endswith(";") else f"&amp;{name}"
+        if m.group(0).endswith(";") and name in html.entities.name2codepoint:
+            return html.escape(chr(html.entities.name2codepoint[name]), quote=False)
+        return "&amp;" + m.group(0)[1:]
+
+    # Bare '&' not followed by an entity-like token
+    text = re.sub(r"&(?![A-Za-z#][A-Za-z0-9]*;)", "&amp;", text)
+    text = _ENTITY_RE.sub(repl, text)
+    return text.encode("utf-8")
 
 
 def _extract_numeric_id(identifier: str) -> str:

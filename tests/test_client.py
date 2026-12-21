@@ -8,6 +8,7 @@ from lostfilm.client import LostFilmClient
 from lostfilm.exceptions import (
     AuthenticationError,
     LostFilmError,
+    NetworkUnavailableError,
     RateLimitError,
     ServerError,
 )
@@ -189,6 +190,28 @@ class TestMakeRequest:
             mocker, exc=requests.exceptions.ConnectionError("no network")
         )
         with pytest.raises(LostFilmError, match="Network error"):
+            client._make_request("http://example.com", "ep")
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            requests.exceptions.ConnectionError("dns failure"),
+            requests.exceptions.Timeout("timed out"),
+        ],
+    )
+    def test_unreachable_server_raises_network_unavailable(self, mocker, exc):
+        client = self._patched_client(mocker, exc=exc)
+        with pytest.raises(NetworkUnavailableError):
+            client._make_request("http://example.com", "ep")
+
+    def test_network_failure_does_not_consume_rate_limit(self, mocker):
+        client = self._patched_client(
+            mocker, exc=requests.exceptions.ConnectionError("no network")
+        )
+        with pytest.raises(NetworkUnavailableError):
+            client._make_request("http://example.com", "ep")
+        # An immediate retry must not be rejected by the rate limiter.
+        with pytest.raises(NetworkUnavailableError):
             client._make_request("http://example.com", "ep")
 
 

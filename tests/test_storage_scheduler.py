@@ -2,6 +2,7 @@ import os
 import unittest
 from datetime import datetime
 from unittest.mock import MagicMock
+from lostfilm.exceptions import NetworkUnavailableError, ParseError
 from lostfilm.models import Episode
 from lostfilm.storage import Storage
 from lostfilm.scheduler import Scheduler
@@ -63,3 +64,26 @@ class TestScheduler(unittest.TestCase):
 
         client.fetch_favorites_feed.assert_called_once()
         storage.store_episodes.assert_called_with([ep])
+
+    def test_check_once_returns_false_when_network_down(self):
+        client = MagicMock()
+        client.fetch_favorites_feed.side_effect = NetworkUnavailableError("no dns")
+        scheduler = Scheduler(client, MagicMock(), interval_seconds=3600)
+        self.assertFalse(scheduler.check_once())
+
+    def test_check_once_returns_true_on_other_errors(self):
+        client = MagicMock()
+        client.fetch_favorites_feed.side_effect = ParseError("bad")
+        scheduler = Scheduler(client, MagicMock(), interval_seconds=3600)
+        self.assertTrue(scheduler.check_once())
+
+    def test_next_delay_backs_off_and_is_capped(self):
+        scheduler = Scheduler(MagicMock(), MagicMock(), interval_seconds=3600)
+        self.assertEqual(scheduler._next_delay(True, 0), 3600)
+        self.assertEqual(scheduler._next_delay(False, 1), 30)
+        self.assertEqual(scheduler._next_delay(False, 2), 60)
+        self.assertEqual(scheduler._next_delay(False, 10), 300)
+
+    def test_next_delay_never_exceeds_interval(self):
+        scheduler = Scheduler(MagicMock(), MagicMock(), interval_seconds=60)
+        self.assertEqual(scheduler._next_delay(False, 10), 60)

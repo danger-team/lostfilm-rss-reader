@@ -223,3 +223,21 @@ class TestParseRssFeedErrors:
     def test_completely_empty_string_raises_parse_error(self):
         with pytest.raises(ParseError):
             parse_rss_feed("")
+
+
+class TestParseRssFeedSanitizing:
+    ITEM = (
+        "  <item>\n"
+        "    <title>{title}</title>\n"
+        "    <link>http://example.com/1</link>\n"
+        "    <guid>http://example.com/?id=1</guid>\n"
+        "  </item>\n"
+    )
+
+    @pytest.mark.parametrize("as_bytes", [False, True])
+    def test_html_entities_and_bare_ampersand_are_tolerated(self, as_bytes):
+        xml = make_rss2(self.ITEM.format(title="Tom &amp; Jerry &nbsp; A & B &copy; [1080p]"))
+        episodes = parse_rss_feed(xml.encode("utf-8") if as_bytes else xml)
+        assert len(episodes) == 1
+        assert "A & B" in episodes[0].title
+        assert "\u00a9" in episodes[0].title
