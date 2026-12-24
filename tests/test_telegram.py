@@ -603,3 +603,27 @@ class TestDownloadBotCallback(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_polling_network_error_logged_without_traceback(caplog):
+    from telegram.error import NetworkError
+
+    from lostfilm.bot import DownloadBot
+
+    DownloadBot._handle_polling_error(NetworkError("httpx.ConnectError: Try again"))
+
+    [record] = caplog.records
+    assert record.levelname == "ERROR"
+    assert "Try again" in record.getMessage()
+    assert record.exc_info is None
+
+
+def test_polling_other_error_keeps_traceback(caplog):
+    from telegram.error import TelegramError
+
+    from lostfilm.bot import DownloadBot
+
+    DownloadBot._handle_polling_error(TelegramError("boom"))
+
+    [record] = caplog.records
+    assert record.exc_info is not None

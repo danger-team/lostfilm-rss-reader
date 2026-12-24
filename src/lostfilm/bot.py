@@ -9,7 +9,7 @@ from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import NetworkError
+from telegram.error import NetworkError, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -543,6 +543,19 @@ class DownloadBot:
         except Exception as e:
             logger.debug("Could not send error notice: %s", e)
 
+    @staticmethod
+    def _handle_polling_error(error: TelegramError) -> None:
+        """Log a failed ``getUpdates`` call; the library retries by itself.
+
+        Must be a plain function and must not raise, otherwise the polling
+        loop is aborted.
+        """
+        if isinstance(error, NetworkError):
+            # Transient (DNS failure, timeout, ...) — a traceback adds nothing.
+            logger.error("Telegram polling network error: %s", error)
+        else:
+            logger.error("Telegram polling error: %s", error, exc_info=error)
+
     # ------------------------------------------------------------------
     # Async entrypoint — safe to run inside any thread's event loop
     # ------------------------------------------------------------------
@@ -584,6 +597,7 @@ class DownloadBot:
             await app.updater.start_polling(
                 allowed_updates=["callback_query", "message"],
                 drop_pending_updates=True,
+                error_callback=self._handle_polling_error,
             )
         except Exception:
             await self._safe_shutdown(app)
